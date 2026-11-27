@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -9,12 +10,23 @@ use shccl_core::{
     Launcher, LauncherConfig, LogStream, ProgressEvent, ProgressSink, VersionManifest, detect_java,
 };
 use tokio::runtime::Handle;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{
+    Receiver, Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel,
+};
 
 use crate::ui::{ACCOUNT_ROWS, LOG_ROWS, VERSION_ROWS};
 
-const LOG_LIMIT: usize = 4000;
+/// Retain enough output for diagnosis without allowing a noisy game process to
+/// turn the in-memory console into a significant allocation.
+const LOG_LIMIT: usize = 1000;
 const LOG_WIDTH: usize = 56;
+/// Progress and process-output events are best effort; bounding their queue
+/// prevents a noisy game or download from growing the GUI's memory without
+/// limit while preserving reliable delivery of task completion events.
+const PROGRESS_QUEUE_LIMIT: usize = 512;
+/// A single malformed game-output line must not occupy a disproportionate
+/// amount of the bounded progress queue or the in-memory log history.
+const MAX_LOG_EVENT_BYTES: usize = 4096;
 
 /// Pages shown in the sidebar. Every CLI area has a matching page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -330,9 +342,11 @@ pub(crate) struct App {
     pub(crate) remote_sel: usize,
     pub(crate) remote_scroll: usize,
     pub(crate) remote_filter: String,
+    /// Manifest indices matching `remote_filter`, rebuilt only when either input changes.
+    remote_indices: Vec<usize>,
     pub(crate) account_sel: usize,
     pub(crate) account_scroll: usize,
-    pub(crate) logs: Vec<String>,
+    pub(crate) logs: VecDeque<String>,
     pub(crate) log_scroll: usize,
     pub(crate) status: Status,
     pub(crate) busy: Option<Busy>,
@@ -347,14 +361,19 @@ pub(crate) struct App {
     pub(crate) started: Instant,
 
     runtime: Handle,
+    /// Low-volume state transitions. These must not be dropped.
     events_tx: UnboundedSender<BackendEvent>,
     events_rx: UnboundedReceiver<BackendEvent>,
+    /// High-volume progress and child-process output. These are best effort.
+    progress_tx: Sender<BackendEvent>,
+    progress_rx: Receiver<BackendEvent>,
     microsoft_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl App {
     pub(crate) fn new(launcher: Launcher, runtime: Handle) -> Self {
         let (events_tx, events_rx) = unbounded_channel();
+        let (progress_tx, progress_rx) = channel(PROGRESS_QUEUE_LIMIT);
         let config = launcher.config();
         let accounts = launcher.accounts();
         let mut app = Self {
@@ -373,9 +392,10 @@ impl App {
             remote_sel: 0,
             remote_scroll: 0,
             remote_filter: String::new(),
+            remote_indices: Vec::new(),
             account_sel: 0,
             account_scroll: 0,
-            logs: Vec::new(),
+            logs: VecDeque::with_capacity(LOG_LIMIT),
             log_scroll: 0,
             status: Status {
                 level: Level::Info,
@@ -393,6 +413,8 @@ impl App {
             runtime,
             events_tx,
             events_rx,
+            progress_tx,
+            progress_rx,
             microsoft_task: None,
         };
         app.refresh_local();
@@ -409,8 +431,9 @@ impl App {
         canvas: &mut sdl3::render::Canvas<sdl3::video::Window>,
         font: &crate::font::UiFont,
         text_engine: &sdl3::ttf::TextEngine,
+        text_cache: &mut crate::ui::TextCache,
     ) -> anyhow::Result<()> {
-        crate::ui::draw(self, canvas, font, text_engine)
+        crate::ui::draw(self, canvas, font, text_engine, text_cache)
     }
 
     // ------------------------------------------------------------------
@@ -529,17 +552,16 @@ impl App {
                 .map(|c| if c.is_control() { ' ' } else { c })
                 .collect();
             if cleaned.is_empty() {
-                self.logs.push(String::new());
+                self.logs.push_back(String::new());
                 continue;
             }
             let chars: Vec<char> = cleaned.chars().collect();
             for chunk in chars.chunks(LOG_WIDTH) {
-                self.logs.push(chunk.iter().collect());
+                self.logs.push_back(chunk.iter().collect());
             }
         }
-        if self.logs.len() > LOG_LIMIT {
-            let excess = self.logs.len() - LOG_LIMIT;
-            self.logs.drain(0..excess);
+        while self.logs.len() > LOG_LIMIT {
+            self.logs.pop_front();
         }
     }
 
@@ -547,27 +569,39 @@ impl App {
         self.logs.len().saturating_sub(LOG_ROWS)
     }
 
-    pub(crate) fn remote_indices(&self) -> Vec<usize> {
-        let Some(manifest) = &self.manifest else {
-            return Vec::new();
-        };
+    pub(crate) fn remote_indices(&self) -> &[usize] {
+        &self.remote_indices
+    }
+
+    fn rebuild_remote_indices(&mut self) {
         let filter = self.remote_filter.trim().to_lowercase();
-        manifest
-            .versions
-            .iter()
-            .enumerate()
-            .filter(|(_, version)| {
-                filter.is_empty()
-                    || version.id.to_lowercase().contains(&filter)
-                    || version.kind.to_lowercase().contains(&filter)
+        self.remote_indices = self
+            .manifest
+            .as_ref()
+            .map(|manifest| {
+                manifest
+                    .versions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, version)| {
+                        filter.is_empty()
+                            || version.id.to_lowercase().contains(&filter)
+                            || version.kind.to_lowercase().contains(&filter)
+                    })
+                    .map(|(index, _)| index)
+                    .collect()
             })
-            .map(|(index, _)| index)
-            .collect()
+            .unwrap_or_default();
+        self.remote_sel = self
+            .remote_sel
+            .min(self.remote_indices.len().saturating_sub(1));
+        self.remote_scroll = self
+            .remote_scroll
+            .min(self.remote_indices.len().saturating_sub(VERSION_ROWS));
     }
 
     pub(crate) fn remote_selected_id(&self) -> Option<String> {
-        let indices = self.remote_indices();
-        let index = *indices.get(self.remote_sel)?;
+        let index = *self.remote_indices.get(self.remote_sel)?;
         self.manifest
             .as_ref()
             .and_then(|manifest| manifest.versions.get(index))
@@ -578,10 +612,23 @@ impl App {
     // Backend events
     // ------------------------------------------------------------------
 
-    pub(crate) fn poll_backend(&mut self) {
+    /// Applies all currently queued backend updates and reports whether any state changed.
+    pub(crate) fn poll_backend(&mut self) -> bool {
+        let mut changed = false;
         while let Ok(event) = self.events_rx.try_recv() {
             self.handle_backend(event);
+            changed = true;
         }
+        // Do not let a flood of game output monopolize the UI thread. Any
+        // remaining entries are consumed by the next event-loop iteration.
+        for _ in 0..PROGRESS_QUEUE_LIMIT {
+            let Ok(event) = self.progress_rx.try_recv() else {
+                break;
+            };
+            self.handle_backend(event);
+            changed = true;
+        }
+        changed
     }
 
     fn handle_backend(&mut self, event: BackendEvent) {
@@ -622,6 +669,7 @@ impl App {
                 self.manifest = Some(manifest);
                 self.remote_sel = 0;
                 self.remote_scroll = 0;
+                self.rebuild_remote_indices();
                 self.busy = None;
                 self.set_status(
                     Level::Success,
@@ -715,7 +763,7 @@ impl App {
         }
     }
 
-    fn progress_sink(tx: UnboundedSender<BackendEvent>) -> ProgressSink {
+    fn progress_sink(tx: Sender<BackendEvent>) -> ProgressSink {
         Arc::new(move |event| {
             let event = match event {
                 ProgressEvent::Step { phase, message } => BackendEvent::Step {
@@ -733,9 +781,14 @@ impl App {
                     total,
                     file,
                 },
-                ProgressEvent::Log { stream, line } => BackendEvent::Log { stream, line },
+                ProgressEvent::Log { stream, line } => BackendEvent::Log {
+                    stream,
+                    line: truncate_log_line(line),
+                },
             };
-            let _ = tx.send(event);
+            // Progress and child output may be extremely verbose. Dropping an
+            // entry when the UI is behind is preferable to unbounded RAM use.
+            let _ = tx.try_send(event);
         })
     }
 
@@ -822,8 +875,9 @@ impl App {
         self.push_log(format!("==> [install] installing Minecraft {version}"));
         let launcher = self.launcher.clone();
         let tx = self.events_tx.clone();
+        let progress_tx = self.progress_tx.clone();
         self.runtime.spawn(async move {
-            let sink = App::progress_sink(tx.clone());
+            let sink = App::progress_sink(progress_tx);
             let result = launcher.install_version(&version, &sink).await;
             if let Ok(list) = launcher.installed_versions() {
                 let _ = tx.send(BackendEvent::Installed(list));
@@ -866,6 +920,7 @@ impl App {
 
         let launcher = self.launcher.clone();
         let tx = self.events_tx.clone();
+        let progress_tx = self.progress_tx.clone();
         let handle = self.runtime.spawn(async move {
             let code = match launcher.microsoft_device_code().await {
                 Ok(code) => code,
@@ -879,7 +934,7 @@ impl App {
                 }
             };
             let _ = tx.send(BackendEvent::MicrosoftCode(code.clone()));
-            let sink = App::progress_sink(tx.clone());
+            let sink = App::progress_sink(progress_tx);
             let (ok, message) = match launcher.microsoft_login(&code, &sink).await {
                 Ok(account) => (
                     true,
@@ -936,10 +991,11 @@ impl App {
         ));
         let launcher = self.launcher.clone();
         let tx = self.events_tx.clone();
+        let progress_tx = self.progress_tx.clone();
         self.runtime.spawn(async move {
-            let sink = App::progress_sink(tx.clone());
+            let sink = App::progress_sink(progress_tx.clone());
             if !launcher.is_installed(&version) {
-                let _ = tx.send(BackendEvent::Step {
+                let _ = progress_tx.try_send(BackendEvent::Step {
                     phase: "version".to_string(),
                     message: format!("Minecraft {version} is not installed; installing it first"),
                 });
@@ -1606,6 +1662,7 @@ impl App {
                 self.remote_filter = value;
                 self.remote_sel = 0;
                 self.remote_scroll = 0;
+                self.rebuild_remote_indices();
                 self.version_tab = VersionTab::Remote;
                 let message = if self.remote_filter.is_empty() {
                     "Remote filter cleared.".to_string()
@@ -1989,6 +2046,23 @@ impl App {
             Action::CancelModal => self.modal = None,
         }
     }
+}
+
+fn truncate_log_line(mut line: String) -> String {
+    if line.len() <= MAX_LOG_EVENT_BYTES {
+        return line;
+    }
+
+    let mut end = MAX_LOG_EVENT_BYTES;
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    line.truncate(end);
+    line.push_str(" [truncated]");
+    // `lines()` may have allocated a very large buffer before it reaches the
+    // GUI. Release that excess capacity before queueing the event.
+    line.shrink_to_fit();
+    line
 }
 
 fn list_rows(page: Page) -> usize {

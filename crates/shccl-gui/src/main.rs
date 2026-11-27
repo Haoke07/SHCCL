@@ -16,7 +16,12 @@ use crate::font::UiFont;
 fn main() -> anyhow::Result<()> {
     let root = parse_root();
 
+    // The GUI mostly waits for network and process I/O. Two scheduler workers
+    // are sufficient for those async tasks and avoid reserving one thread stack
+    // per available CPU core on high-core-count machines.
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(4)
         .enable_all()
         .build()?;
     let launcher = {
@@ -47,6 +52,7 @@ fn main() -> anyhow::Result<()> {
     let ttf = ttf::init()?;
     let font = UiFont::load_system(&ttf, scale)?;
     let text_engine = ttf::TextEngine::new(&canvas.texture_creator())?;
+    let mut text_cache = ui::TextCache::new();
 
     // Text input is always enabled; the application only consumes it while an
     // input dialog is open.
@@ -54,42 +60,65 @@ fn main() -> anyhow::Result<()> {
 
     let mut event_pump = sdl.event_pump()?;
     let mut app = App::new(launcher, runtime.handle().clone());
+    let mut dirty = true;
 
     while !app.quit {
+        // SDL cannot wake this event pump for Tokio channel messages. A short
+        // timeout keeps backend updates responsive, while an idle window no
+        // longer redraws continuously.
+        let timeout = if app.busy.is_some() {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(100)
+        };
+        if let Some(event) = event_pump.wait_event_timeout(timeout) {
+            dirty |= handle_event(&mut app, event);
+        }
         for event in event_pump.poll_iter() {
-            match event {
-                Event::Quit { .. } => app.quit = true,
-                Event::KeyDown {
-                    keycode: Some(keycode),
-                    keymod,
-                    ..
-                } => app.handle_key(keycode, keymod),
-                Event::TextInput { text, .. } => app.handle_text(&text),
-                Event::MouseMotion { x, y, .. } => app.update_mouse(to_logical(x), to_logical(y)),
-                Event::MouseButtonDown {
-                    mouse_btn: MouseButton::Left,
-                    x,
-                    y,
-                    ..
-                } => app.handle_click(to_logical(x), to_logical(y)),
-                Event::MouseWheel {
-                    y,
-                    mouse_x,
-                    mouse_y,
-                    ..
-                } => {
-                    app.handle_wheel(to_logical(mouse_x), to_logical(mouse_y), y);
-                }
-                _ => {}
-            }
+            dirty |= handle_event(&mut app, event);
         }
 
-        app.poll_backend();
-        app.draw(&mut canvas, &font, &text_engine)?;
-        std::thread::sleep(Duration::from_millis(16));
+        dirty |= app.poll_backend();
+        if app.quit {
+            break;
+        }
+        // The indeterminate progress indicator is the only continuous
+        // animation. Redraw it at 20 FPS instead of redrawing idle UI at 60.
+        dirty |= app.busy.is_some();
+        if dirty {
+            app.draw(&mut canvas, &font, &text_engine, &mut text_cache)?;
+            dirty = false;
+        }
     }
 
     Ok(())
+}
+
+fn handle_event(app: &mut App, event: Event) -> bool {
+    match event {
+        Event::Quit { .. } => app.quit = true,
+        Event::KeyDown {
+            keycode: Some(keycode),
+            keymod,
+            ..
+        } => app.handle_key(keycode, keymod),
+        Event::TextInput { text, .. } => app.handle_text(&text),
+        Event::MouseMotion { x, y, .. } => app.update_mouse(to_logical(x), to_logical(y)),
+        Event::MouseButtonDown {
+            mouse_btn: MouseButton::Left,
+            x,
+            y,
+            ..
+        } => app.handle_click(to_logical(x), to_logical(y)),
+        Event::MouseWheel {
+            y,
+            mouse_x,
+            mouse_y,
+            ..
+        } => app.handle_wheel(to_logical(mouse_x), to_logical(mouse_y), y),
+        _ => return false,
+    }
+    true
 }
 
 /// Convert window coordinates into the scaled drawing space. The window is not

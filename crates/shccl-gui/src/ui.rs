@@ -1,7 +1,9 @@
+use std::collections::HashMap;
+
 use anyhow::Result;
 use sdl3::pixels::Color;
 use sdl3::render::{Canvas, FRect};
-use sdl3::ttf::{Font, TextEngine};
+use sdl3::ttf::{Font, Text, TextEngine};
 use sdl3::video::Window;
 use shccl_core::DeviceCode;
 
@@ -59,9 +61,74 @@ fn footer_rect() -> FRect {
     FRect::new(10.0, 362.0, LOGICAL_WIDTH - 20.0, 30.0)
 }
 
+struct CachedText {
+    text: Text,
+    last_used: u64,
+}
+
+/// Renderer text objects retain their glyph textures. Keeping them for the
+/// current screen avoids re-laying out and uploading every static label on
+/// every frame, while generation pruning keeps memory bounded.
+pub(crate) struct TextCache {
+    entries: HashMap<Color, HashMap<String, CachedText>>,
+    generation: u64,
+}
+
+impl TextCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            generation: 0,
+        }
+    }
+
+    fn begin_frame(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn draw(
+        &mut self,
+        engine: &TextEngine,
+        font: &Font<'static>,
+        text: &str,
+        color: Color,
+        x: f32,
+        y: f32,
+    ) -> Result<()> {
+        let text = sanitize(text);
+        let generation = self.generation;
+        let entries = self.entries.entry(color).or_default();
+        if let Some(cached) = entries.get_mut(text.as_ref()) {
+            cached.last_used = generation;
+            return Ok(cached.text.draw(x, y)?);
+        }
+
+        let mut rendered = engine.create_text(font, text.as_ref())?;
+        rendered.set_color(color)?;
+        rendered.draw(x, y)?;
+        entries.insert(
+            text.into_owned(),
+            CachedText {
+                text: rendered,
+                last_used: generation,
+            },
+        );
+        Ok(())
+    }
+
+    fn end_frame(&mut self) {
+        let generation = self.generation;
+        self.entries.retain(|_, entries| {
+            entries.retain(|_, cached| cached.last_used == generation);
+            !entries.is_empty()
+        });
+    }
+}
+
 struct Painter<'a> {
     canvas: &'a mut Canvas<Window>,
     text_engine: &'a TextEngine,
+    text_cache: &'a mut TextCache,
     font: &'a Font<'static>,
     scale: f32,
     char_width: f32,
@@ -96,12 +163,16 @@ impl Painter<'_> {
     }
 
     fn text(&mut self, text: &str, x: f32, y: f32, color: Color) -> Result<()> {
-        let mut rendered = self.text_engine.create_text(self.font, &sanitize(text))?;
-        rendered.set_color(color)?;
         // The glyphs were rasterized at the device resolution, so place them on
         // whole device pixels to keep them sharp.
-        rendered.draw((x * self.scale).round(), (y * self.scale).round())?;
-        Ok(())
+        self.text_cache.draw(
+            self.text_engine,
+            self.font,
+            text,
+            color,
+            (x * self.scale).round(),
+            (y * self.scale).round(),
+        )
     }
 
     /// Vertical position that centers one line of text inside `rect`.
@@ -890,7 +961,7 @@ impl Painter<'_> {
             let offset = app.log_scroll.min(total.saturating_sub(LOG_ROWS));
             let end = total - offset;
             let start = end.saturating_sub(LOG_ROWS);
-            for (line, text) in app.logs[start..end].iter().enumerate() {
+            for (line, text) in app.logs.iter().skip(start).take(end - start).enumerate() {
                 let color = if text.starts_with("==>") {
                     ACCENT
                 } else if text.starts_with("!!!") || text.starts_with("[stderr]") {
@@ -1147,7 +1218,9 @@ pub(crate) fn draw(
     canvas: &mut Canvas<Window>,
     font: &UiFont,
     text_engine: &TextEngine,
+    text_cache: &mut TextCache,
 ) -> Result<()> {
+    text_cache.begin_frame();
     canvas.set_draw_color(BACKGROUND);
     canvas.clear();
 
@@ -1157,6 +1230,7 @@ pub(crate) fn draw(
         let mut painter = Painter {
             canvas,
             text_engine,
+            text_cache,
             font: font.font(),
             scale: font.scale(),
             char_width: font.char_width(),
@@ -1188,6 +1262,7 @@ pub(crate) fn draw(
 
     app.hits = hits;
     app.scroll_hits = scroll_hits;
+    text_cache.end_frame();
     canvas.present();
     Ok(())
 }
@@ -1215,16 +1290,21 @@ fn page_hint(page: Page) -> &'static str {
     }
 }
 
-fn sanitize(text: &str) -> String {
-    text.chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
-        .collect()
+fn sanitize(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.chars().any(char::is_control) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(
+        text.chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect(),
+    )
 }
 
 fn clip(text: &str, max_chars: usize) -> String {
     let text = sanitize(text);
     if text.chars().count() <= max_chars {
-        return text;
+        return text.into_owned();
     }
     if max_chars == 0 {
         return String::new();
