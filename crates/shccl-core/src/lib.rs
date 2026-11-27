@@ -14,6 +14,7 @@ mod launcher;
 pub mod microsoft;
 pub mod paths;
 pub mod progress;
+mod runtime;
 mod util;
 pub mod version;
 

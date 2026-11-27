@@ -9,7 +9,7 @@ default-members = ["crates/shccl-cli"]
 resolver = "2"
 
 [workspace.package]
-version = "0.10.1"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -30,6 +30,7 @@ sdl3 = { version = "0.20", features = ["main", "ttf"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha1 = "0.10"
+sha2 = "0.10"
 thiserror = "2.0"
 tokio = { version = "1.0", features = [
     "fs",

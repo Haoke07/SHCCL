@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
 
 use crate::error::{Error, Result};
 
@@ -67,6 +68,11 @@ pub(crate) fn sha1_bytes(bytes: &[u8]) -> String {
 pub(crate) fn sha1_file(path: &Path) -> Result<String> {
     let bytes = fs::read(path)?;
     Ok(sha1_bytes(&bytes))
+}
+
+pub(crate) fn sha256_file(path: &Path) -> Result<String> {
+    let bytes = fs::read(path)?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
 fn restrict_permissions(path: &Path) -> Result<()> {

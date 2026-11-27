@@ -11,6 +11,7 @@ use crate::launch::{self, LaunchHandle, LaunchPlan, LaunchRequest};
 use crate::microsoft::{self, DeviceCode, MicrosoftAuth};
 use crate::paths::{LauncherPaths, validate_version_id};
 use crate::progress::{Phase, ProgressEvent, ProgressSink};
+use crate::runtime::RuntimeManager;
 use crate::util::{read_json, read_lock, write_bytes_atomic, write_json, write_lock};
 use crate::version::{AssetIndex, VersionDetails, VersionManifest};
 
@@ -19,6 +20,21 @@ const VERSION_MANIFEST_URL: &str =
 const RESOURCES_BASE_URL: &str = "https://resources.download.minecraft.net";
 
 /// Contents of the empty ZIP archive Mojang publishes as a placeholder JAR.
+/// Mojang metadata supplies this for modern versions. Older release metadata
+/// omits it, so retain the Minecraft runtime requirements as a fallback.
+fn required_java(version_id: &str, details: &VersionDetails) -> Option<u32> {
+    details.required_java().or_else(|| {
+        let mut parts = version_id.split('.');
+        let major = parts.next()?.parse::<u32>().ok()?;
+        let minor = parts.next()?.parse::<u32>().ok()?;
+        match (major, minor) {
+            (1, 21..) => Some(21),
+            (1, 17..) => Some(17),
+            _ => Some(8),
+        }
+    })
+}
+
 const EMPTY_JAR: [u8; 22] = [
     0x50, 0x4b, 0x05, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -27,6 +43,7 @@ const EMPTY_JAR: [u8; 22] = [
 struct Inner {
     paths: LauncherPaths,
     downloader: Downloader,
+    runtime: RuntimeManager,
     microsoft: MicrosoftAuth,
     config: RwLock<LauncherConfig>,
     accounts: RwLock<AccountStore>,
@@ -48,11 +65,13 @@ impl Launcher {
         let http = build_http_client()?;
         let microsoft = MicrosoftAuth::with_client(http.clone());
         let downloader = Downloader::new(http, config.download_concurrency());
+        let runtime = RuntimeManager::new(downloader.clone());
 
         Ok(Self {
             inner: Arc::new(Inner {
                 paths,
                 downloader,
+                runtime,
                 microsoft,
                 config: RwLock::new(config),
                 accounts: RwLock::new(accounts),
@@ -514,7 +533,13 @@ impl Launcher {
             .java_path
             .clone()
             .or_else(|| config.java_path.clone());
-        let java = detect_java(java_path.as_deref(), details.required_java())?;
+        let java = self
+            .resolve_java(
+                java_path.as_deref(),
+                required_java(&request.version_id, &details),
+                sink,
+            )
+            .await?;
         sink(ProgressEvent::Step {
             phase: Phase::Launch,
             message: format!(
@@ -541,8 +566,32 @@ impl Launcher {
             .java_path
             .clone()
             .or_else(|| config.java_path.clone());
-        let java = detect_java(java_path.as_deref(), details.required_java())?;
+        let java = detect_java(
+            java_path.as_deref(),
+            required_java(&request.version_id, &details),
+        )?;
         launch::build_plan(&self.inner.paths, &details, request, &config, &java)
+    }
+
+    async fn resolve_java(
+        &self,
+        configured: Option<&Path>,
+        required: Option<u32>,
+        sink: &ProgressSink,
+    ) -> Result<crate::java::JavaRuntime> {
+        if let Some(configured) = configured {
+            return detect_java(Some(configured), required);
+        }
+        match detect_java(None, required) {
+            Ok(java) => Ok(java),
+            Err(Error::JavaNotFound(_) | Error::JavaTooOld { .. }) => {
+                self.inner
+                    .runtime
+                    .resolve(&self.inner.paths, required, sink)
+                    .await
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn resolve_version(

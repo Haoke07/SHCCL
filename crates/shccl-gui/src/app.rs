@@ -781,6 +781,17 @@ impl App {
                     total,
                     file,
                 },
+                ProgressEvent::Bytes {
+                    phase,
+                    downloaded,
+                    total,
+                    file,
+                } => BackendEvent::Batch {
+                    phase: phase.to_string(),
+                    completed: downloaded,
+                    total: total.unwrap_or(0),
+                    file,
+                },
                 ProgressEvent::Log { stream, line } => BackendEvent::Log {
                     stream,
                     line: truncate_log_line(line),

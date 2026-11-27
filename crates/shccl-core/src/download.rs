@@ -10,7 +10,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::error::{Error, Result};
 use crate::progress::{Phase, ProgressEvent, ProgressSink};
-use crate::util::sha1_file;
+use crate::util::{sha1_file, sha256_file};
 
 const USER_AGENT: &str = concat!("SHCCL/", env!("CARGO_PKG_VERSION"));
 
@@ -46,6 +46,94 @@ impl Downloader {
     pub(crate) async fn fetch_json<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
         let response = self.http.get(url).send().await?.error_for_status()?;
         Ok(response.json::<T>().await?)
+    }
+
+    /// Download a single archive atomically and verify Azul's SHA-256 checksum.
+    pub(crate) async fn download_sha256(
+        &self,
+        url: &str,
+        path: &Path,
+        expected: &str,
+        phase: Phase,
+        sink: &ProgressSink,
+    ) -> Result<()> {
+        if path.exists() {
+            let existing = path.to_path_buf();
+            let valid = tokio::task::spawn_blocking(move || sha256_file(&existing))
+                .await
+                .map_err(|error| Error::Download(format!("checksum task failed: {error}")))??;
+            if valid.eq_ignore_ascii_case(expected) {
+                return Ok(());
+            }
+            tokio::fs::remove_file(path).await?;
+        }
+
+        let parent = path.parent().ok_or_else(|| {
+            Error::Download(format!("runtime archive has no parent: {}", path.display()))
+        })?;
+        tokio::fs::create_dir_all(parent).await?;
+        let part = path.with_extension("zip.part");
+        let mut last_error = String::new();
+        for attempt in 1..=3 {
+            let result = async {
+                let mut response = self.http.get(url).send().await?.error_for_status()?;
+                let total = response.content_length();
+                let file_name = file_label(path);
+                let mut downloaded = 0_u64;
+                let mut last_reported = 0_u64;
+                let mut file = tokio::fs::File::create(&part).await?;
+                while let Some(chunk) = response.chunk().await? {
+                    file.write_all(&chunk).await?;
+                    downloaded += chunk.len() as u64;
+                    // Update no more often than once per MiB, always retaining
+                    // the final value below.
+                    if downloaded.saturating_sub(last_reported) >= 1024 * 1024 {
+                        sink(ProgressEvent::Bytes {
+                            phase,
+                            downloaded,
+                            total,
+                            file: file_name.clone(),
+                        });
+                        last_reported = downloaded;
+                    }
+                }
+                file.flush().await?;
+                sink(ProgressEvent::Bytes {
+                    phase,
+                    downloaded,
+                    total,
+                    file: file_name,
+                });
+                let checksum_path = part.clone();
+                let actual = tokio::task::spawn_blocking(move || sha256_file(&checksum_path))
+                    .await
+                    .map_err(|error| Error::Download(format!("checksum task failed: {error}")))??;
+                if !actual.eq_ignore_ascii_case(expected) {
+                    return Err(Error::Checksum {
+                        path: path.display().to_string(),
+                        expected: expected.to_string(),
+                        actual,
+                    });
+                }
+                if path.exists() {
+                    tokio::fs::remove_file(path).await?;
+                }
+                tokio::fs::rename(&part, path).await?;
+                Ok::<(), Error>(())
+            }
+            .await;
+            match result {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    let _ = tokio::fs::remove_file(&part).await;
+                    last_error = error.to_string();
+                    if attempt < 3 {
+                        tokio::time::sleep(Duration::from_millis(300 * attempt)).await;
+                    }
+                }
+            }
+        }
+        Err(Error::Download(format!("{}: {last_error}", path.display())))
     }
 
     pub(crate) async fn download_all(

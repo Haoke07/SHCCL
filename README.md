@@ -32,7 +32,7 @@ SHCCL 采用 Cargo workspace 组织，核心逻辑与交互前端分离。当前
 ## 环境要求
 
 - Rust 1.88+（edition 2024，使用 `if let` 链等 1.88 稳定特性）
-- Java 21+（新版 Minecraft 所需；旧版本可用 Java 8/17，启动器会读取版本 JSON 的 `javaVersion.majorVersion` 做最低版本检查）
+- Java（可选）：启动器会优先使用 `--java` / `java_path`，然后使用 `JAVA_HOME` / `PATH`；没有满足版本要求的本地 Java 时，会自动下载 Azul Zulu 运行时。新版 Minecraft 通常需要 Java 21，旧版本使用 Java 8/17。
 - SDL3 与 SDL3_ttf（仅构建/运行 GUI 需要；也可以通过 Cargo feature 从源码构建）
 
 默认目录：
@@ -40,6 +40,8 @@ SHCCL 采用 Cargo workspace 组织，核心逻辑与交互前端分离。当前
 - Linux: `$XDG_DATA_HOME/shccl` 或 `~/.local/share/shccl`
 - macOS: `~/Library/Application Support/SHCCL`
 - Windows: `%APPDATA%\SHCCL`
+
+自动下载的 Azul Zulu 运行时保存在 `<root>/runtime/zulu-<Java 主版本>-<OS>-<架构>/`，与 `assets`、`libraries`、账号和配置等启动器数据共享，而不写入任何单独版本的游戏目录。下载会按当前 OS 和 CPU 架构选择 ZIP 包，并用 Azul 提供的 SHA-256 校验；已有且可运行的缓存会直接复用。
 
 可通过 `--root <DIR>` 或环境变量 `SHCCL_ROOT` 指定现有 `.minecraft` 目录。
 
@@ -161,6 +163,8 @@ shccl config reset --version 1.21.4
 ```
 
 `game_dir` 为空时不会再把 launcher root 当作所有版本的游戏目录，而是使用该版本自己的 `versions/<version_id>`。已有的 `saves`、`resourcepacks`、`options.txt` 如需继续复用，可以把全局或版本级 `game_dir` 指向原目录。
+
+Java 解析顺序为：`launch --java`、版本/全局 `java_path`、`JAVA_HOME` / `PATH`，最后是自动下载的 Azul Zulu。显式指定的 Java 无法运行或版本过低时会直接报错，不会被自动下载的运行时静默替换。对于缺少 `javaVersion` 的旧版 Minecraft，自动选择 Java 8；1.17–1.20 选择 Java 17；1.21+ 选择 Java 21。
 
 `check_files` 默认开启。启动前 SHCCL 会自动补全可以本地重建的文件（例如 Mojang 的空占位 JAR，以及从 `libraries` 中的 natives 归档解压缺失的 natives），然后校验版本所需的库文件。设为 `false` 时会同时跳过自动补全与校验并继续启动，适合由其它启动器维护、且不需要 SHCCL 改动的安装目录：
 

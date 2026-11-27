@@ -57,6 +57,11 @@ impl LauncherPaths {
         self.root.join("logs")
     }
 
+    /// Shared, launcher-managed Java runtimes downloaded from Azul Zulu.
+    pub fn runtimes_dir(&self) -> PathBuf {
+        self.root.join("runtime")
+    }
+
     pub fn version_dir(&self, version_id: &str) -> PathBuf {
         self.versions_dir().join(version_id)
     }
@@ -115,6 +120,7 @@ impl LauncherPaths {
             self.indexes_dir(),
             self.objects_dir(),
             self.logs_dir(),
+            self.runtimes_dir(),
         ] {
             std::fs::create_dir_all(&dir)?;
         }

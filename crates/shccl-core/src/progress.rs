@@ -12,6 +12,7 @@ pub enum Phase {
     Natives,
     Launch,
     Auth,
+    Runtime,
 }
 
 impl fmt::Display for Phase {
@@ -23,6 +24,7 @@ impl fmt::Display for Phase {
             Self::Natives => "natives",
             Self::Launch => "launch",
             Self::Auth => "auth",
+            Self::Runtime => "runtime",
         };
         f.write_str(name)
     }
@@ -44,6 +46,14 @@ pub enum ProgressEvent {
         phase: Phase,
         completed: u64,
         total: u64,
+        file: String,
+    },
+    /// Byte-level progress for a single large download. `total` is absent when
+    /// the server did not send a Content-Length header.
+    Bytes {
+        phase: Phase,
+        downloaded: u64,
+        total: Option<u64>,
         file: String,
     },
     /// A line captured from the game process.

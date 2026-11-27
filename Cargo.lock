@@ -1556,6 +1556,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest",
+]
+
+[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1566,7 +1577,7 @@ dependencies = [
 
 [[package]]
 name = "shccl-cli"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1578,7 +1589,7 @@ dependencies = [
 
 [[package]]
 name = "shccl-core"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "futures-util",
  "md-5",
@@ -1586,6 +1597,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
+ "sha2",
  "thiserror",
  "tokio",
  "tracing",
@@ -1594,7 +1606,7 @@ dependencies = [
 
 [[package]]
 name = "shccl-gui"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "sdl3",
@@ -1605,7 +1617,7 @@ dependencies = [
 
 [[package]]
 name = "shccl-tui"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "crossterm",

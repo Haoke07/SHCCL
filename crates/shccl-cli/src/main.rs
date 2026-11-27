@@ -594,6 +594,18 @@ fn config(launcher: &Launcher, version: Option<&str>, action: ConfigAction) -> R
     Ok(())
 }
 
+fn format_bytes(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    const KIB: u64 = 1024;
+    if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn cli_progress() -> ProgressSink {
     Arc::new(|event| match event {
         ProgressEvent::Step { phase, message } => {
@@ -611,6 +623,20 @@ fn cli_progress() -> ProgressSink {
                 eprintln!("    [{phase}] {completed}/{total} {file}");
             }
         }
+        ProgressEvent::Bytes {
+            phase,
+            downloaded,
+            total,
+            file,
+        } => match total {
+            Some(total) => eprintln!(
+                "    [{phase}] {} / {} ({:.0}%) {file}",
+                format_bytes(downloaded),
+                format_bytes(total),
+                downloaded as f64 / total.max(1) as f64 * 100.0,
+            ),
+            None => eprintln!("    [{phase}] {} {file}", format_bytes(downloaded)),
+        },
         ProgressEvent::Log { .. } => {}
     })
 }
