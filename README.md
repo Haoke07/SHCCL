@@ -340,6 +340,18 @@ sdl3 = { version = "0.20", features = ["main", "ttf", "build-from-source-static"
 
 初次构建会更慢，并需要相应的 C 工具链（SDL3 与 SDL3_ttf 都会从源码构建）。
 
+### Windows 7 发布构建
+
+默认的 `x86_64-pc-windows-gnu` Rust 标准库面向 Windows 10+，会导入 Windows 7 中不存在的 `bcryptprimitives.dll!ProcessPrng`。请使用 nightly Rust 的 Windows 7 目标，并重建标准库：
+
+```bash
+sh scripts/build-windows7-gui.sh
+```
+
+该脚本会构建整个 workspace，需要已安装 `rust-src` 组件和 MinGW-w64 交叉工具链（`x86_64-w64-mingw32-gcc`、`g++`、`ar`）。产物位于 `target/x86_64-win7-windows-gnu/release/`；其中 GUI 为 `shccl-gui.exe`。它使用 Windows 7 可用的 `ADVAPI32!SystemFunction036`（`RtlGenRandom`），而非 `ProcessPrng`。
+
+Windows 7 不内置 Universal CRT（UCRT）。GUI 的 SDL3/SDL3_ttf 静态构建仍依赖 `api-ms-win-crt-*.dll`，因此目标系统必须是 **Windows 7 SP1**，并预先安装 [KB2999226（Universal C Runtime）](https://support.microsoft.com/help/2999226/update-for-universal-c-runtime-in-windows) 或等效的、仍支持 Windows 7 的 Visual C++ Redistributable。缺少该运行库时，程序会在启动时提示缺少 `api-ms-win-crt-*.dll`。
+
 ## 安全与隐私
 
 - 离线账号只保存用户名与 UUID；Microsoft 账号会保存访问令牌与刷新令牌，`accounts.json` 在 Unix 上权限为 `0600`。

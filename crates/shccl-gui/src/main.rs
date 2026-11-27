@@ -1,3 +1,6 @@
+// A GUI executable must not allocate a console window when started from Explorer.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod app;
 mod font;
 mod ui;
