@@ -636,13 +636,23 @@ impl Painter<'_> {
                         Action::PreviewLaunch(version.id.clone()),
                     )?;
                     self.button(
-                        FRect::new(main.x + 246.0, action_y, 94.0, 22.0),
-                        "Install Fabric",
+                        FRect::new(main.x + 246.0, action_y, 64.0, 22.0),
+                        "Fabric",
                         Action::InstallFabric(version.id.clone()),
+                    )?;
+                    self.button(
+                        FRect::new(main.x + 316.0, action_y, 64.0, 22.0),
+                        "Forge",
+                        Action::InstallForge(version.id.clone()),
+                    )?;
+                    self.button(
+                        FRect::new(main.x + 386.0, action_y, 72.0, 22.0),
+                        "NeoForge",
+                        Action::InstallNeoForge(version.id.clone()),
                     )?;
                 }
                 self.button(
-                    FRect::new(main.x + 346.0, action_y, 64.0, 22.0),
+                    FRect::new(main.x + 464.0, action_y, 64.0, 22.0),
                     "Logs",
                     Action::SetPage(Page::Logs),
                 )?;
@@ -665,9 +675,19 @@ impl Painter<'_> {
                         Action::SetDefaultVersion(id.clone()),
                     )?;
                     self.button(
-                        FRect::new(main.x + 246.0, action_y, 94.0, 22.0),
-                        "Install Fabric",
-                        Action::InstallFabric(id),
+                        FRect::new(main.x + 246.0, action_y, 64.0, 22.0),
+                        "Fabric",
+                        Action::InstallFabric(id.clone()),
+                    )?;
+                    self.button(
+                        FRect::new(main.x + 316.0, action_y, 64.0, 22.0),
+                        "Forge",
+                        Action::InstallForge(id.clone()),
+                    )?;
+                    self.button(
+                        FRect::new(main.x + 386.0, action_y, 72.0, 22.0),
+                        "NeoForge",
+                        Action::InstallNeoForge(id),
                     )?;
                 }
             }

@@ -69,6 +69,16 @@ cargo run -p shccl-cli -- versions --remote --limit 10
 # 安装（客户端、libraries、natives、assets）
 cargo run -p shccl-cli -- install 1.21.4
 
+# 安装三种主流 Mod Loader（不指定 --loader 时自动选择最新兼容版本）
+cargo run -p shccl-cli -- fabric 1.21.4
+cargo run -p shccl-cli -- forge 1.20.1
+cargo run -p shccl-cli -- neo-forge 1.21.4
+
+# 也可安装后立即启动
+cargo run -p shccl-cli -- launch 1.21.4 --fabric
+cargo run -p shccl-cli -- launch 1.20.1 --forge
+cargo run -p shccl-cli -- launch 1.21.4 --neoforge
+
 # 设置默认版本后直接启动
 cargo run -p shccl-cli -- config set-default-version 1.21.4
 cargo run -p shccl-cli -- launch
@@ -86,11 +96,17 @@ cargo run -p shccl-cli -- launch 1.21.4 -- --fullscreen
 shccl doctor
 shccl versions [--remote] [--limit N]
 shccl install <VERSION>
+shccl fabric <MINECRAFT_VERSION> [--loader VERSION]
+shccl forge <MINECRAFT_VERSION> [--loader VERSION]
+shccl neo-forge <MINECRAFT_VERSION> [--loader VERSION]
 shccl login offline <NAME>
 shccl login microsoft [--legacy]
 shccl accounts
 shccl select <USERNAME|UUID>
-shccl launch [VERSION] [--account NAME] [--java PATH] [--memory MiB]
+shccl launch [VERSION] [--fabric [--fabric-loader VERSION]
+              | --forge [--forge-loader VERSION]
+              | --neoforge [--neoforge-loader VERSION]]
+              [--account NAME] [--java PATH] [--memory MiB]
               [--game-dir DIR] [--width W --height H] [--dry-run]
               [-- GAME_ARGS...]
 shccl config show [--version VERSION]

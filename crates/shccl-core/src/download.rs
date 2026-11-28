@@ -48,6 +48,11 @@ impl Downloader {
         Ok(response.json::<T>().await?)
     }
 
+    pub(crate) async fn fetch_text(&self, url: &str) -> Result<String> {
+        let response = self.http.get(url).send().await?.error_for_status()?;
+        Ok(response.text().await?)
+    }
+
     /// Download a single archive atomically and verify Azul's SHA-256 checksum.
     pub(crate) async fn download_sha256(
         &self,

@@ -267,6 +267,8 @@ pub(crate) enum Action {
     InstallInput,
     InstallVersion(String),
     InstallFabric(String),
+    InstallForge(String),
+    InstallNeoForge(String),
     RepairVersion(String),
     LaunchVersion(String),
     PreviewLaunch(String),
@@ -923,6 +925,90 @@ impl App {
                 Err(error) => (
                     false,
                     format!("Fabric installation failed for {minecraft_version}: {error}"),
+                ),
+            };
+            let _ = tx.send(BackendEvent::TaskDone {
+                task: TaskKind::Install,
+                ok,
+                message,
+            });
+        });
+    }
+
+    fn start_forge_install(&mut self, minecraft_version: String) {
+        if !self.ensure_idle() {
+            return;
+        }
+        self.busy = Some(Busy::new(format!(
+            "Installing Forge for Minecraft {minecraft_version}"
+        )));
+        self.push_log(format!(
+            "==> [forge] installing latest compatible Forge for Minecraft {minecraft_version}"
+        ));
+        let launcher = self.launcher.clone();
+        let tx = self.events_tx.clone();
+        let progress_tx = self.progress_tx.clone();
+        self.runtime.spawn(async move {
+            let sink = App::progress_sink(progress_tx);
+            let result = launcher
+                .install_forge(&minecraft_version, None, &sink)
+                .await;
+            if let Ok(list) = launcher.installed_versions() {
+                let _ = tx.send(BackendEvent::Installed(list));
+            }
+            let (ok, message) = match result {
+                Ok(report) => (
+                    true,
+                    format!(
+                        "Installed Forge {}: {} libraries, {} native archives, {} assets.",
+                        report.version_id, report.libraries, report.natives, report.assets
+                    ),
+                ),
+                Err(error) => (
+                    false,
+                    format!("Forge installation failed for {minecraft_version}: {error}"),
+                ),
+            };
+            let _ = tx.send(BackendEvent::TaskDone {
+                task: TaskKind::Install,
+                ok,
+                message,
+            });
+        });
+    }
+
+    fn start_neoforge_install(&mut self, minecraft_version: String) {
+        if !self.ensure_idle() {
+            return;
+        }
+        self.busy = Some(Busy::new(format!(
+            "Installing NeoForge for Minecraft {minecraft_version}"
+        )));
+        self.push_log(format!(
+            "==> [neoforge] installing latest compatible NeoForge for Minecraft {minecraft_version}"
+        ));
+        let launcher = self.launcher.clone();
+        let tx = self.events_tx.clone();
+        let progress_tx = self.progress_tx.clone();
+        self.runtime.spawn(async move {
+            let sink = App::progress_sink(progress_tx);
+            let result = launcher
+                .install_neoforge(&minecraft_version, None, &sink)
+                .await;
+            if let Ok(list) = launcher.installed_versions() {
+                let _ = tx.send(BackendEvent::Installed(list));
+            }
+            let (ok, message) = match result {
+                Ok(report) => (
+                    true,
+                    format!(
+                        "Installed NeoForge {}: {} libraries, {} native archives, {} assets.",
+                        report.version_id, report.libraries, report.natives, report.assets
+                    ),
+                ),
+                Err(error) => (
+                    false,
+                    format!("NeoForge installation failed for {minecraft_version}: {error}"),
                 ),
             };
             let _ = tx.send(BackendEvent::TaskDone {
@@ -2091,6 +2177,8 @@ impl App {
             Action::InstallInput => self.open_install_modal(),
             Action::InstallVersion(version) => self.start_install(version),
             Action::InstallFabric(version) => self.start_fabric_install(version),
+            Action::InstallForge(version) => self.start_forge_install(version),
+            Action::InstallNeoForge(version) => self.start_neoforge_install(version),
             Action::RepairVersion(version) => self.repair_version(version),
             Action::LaunchVersion(version) => self.start_launch(version),
             Action::PreviewLaunch(version) => self.preview_launch(version),

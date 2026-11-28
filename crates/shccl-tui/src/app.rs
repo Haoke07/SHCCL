@@ -920,6 +920,69 @@ impl App {
         });
     }
 
+    fn start_forge_install(&mut self, minecraft_version: String) {
+        self.start_mod_loader_install("Forge", minecraft_version, |launcher, version, sink| async move {
+            launcher.install_forge(&version, None, &sink).await
+        });
+    }
+
+    fn start_neoforge_install(&mut self, minecraft_version: String) {
+        self.start_mod_loader_install(
+            "NeoForge",
+            minecraft_version,
+            |launcher, version, sink| async move {
+                launcher.install_neoforge(&version, None, &sink).await
+            },
+        );
+    }
+
+    fn start_mod_loader_install<F, Fut>(
+        &mut self,
+        loader_name: &'static str,
+        minecraft_version: String,
+        install: F,
+    ) where
+        F: FnOnce(Launcher, String, ProgressSink) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = shccl_core::Result<shccl_core::InstallReport>>
+            + Send
+            + 'static,
+    {
+        if !self.ensure_idle() {
+            return;
+        }
+        self.busy = Some(Busy::new(format!(
+            "Installing {loader_name} for Minecraft {minecraft_version}"
+        )));
+        self.push_log(format!("==> [{loader_name}] installing latest compatible release for Minecraft {minecraft_version}"));
+        let launcher = self.launcher.clone();
+        let tx = self.events_tx.clone();
+        self.runtime.spawn(async move {
+            let sink = App::progress_sink(tx.clone());
+            let result = install(launcher.clone(), minecraft_version.clone(), sink).await;
+            if let Ok(list) = launcher.installed_versions() {
+                let _ = tx.send(BackendEvent::Installed(list));
+            }
+            let (ok, message) = match result {
+                Ok(report) => (
+                    true,
+                    format!(
+                        "Installed {loader_name} {}: {} libraries, {} native archives, {} assets.",
+                        report.version_id, report.libraries, report.natives, report.assets
+                    ),
+                ),
+                Err(error) => (
+                    false,
+                    format!("{loader_name} installation failed for {minecraft_version}: {error}"),
+                ),
+            };
+            let _ = tx.send(BackendEvent::TaskDone {
+                task: TaskKind::Install,
+                ok,
+                message,
+            });
+        });
+    }
+
     fn run_install(&mut self, version: String) {
         self.push_log(format!("==> [install] installing Minecraft {version}"));
         let launcher = self.launcher.clone();
@@ -1320,6 +1383,8 @@ impl App {
             KeyCode::Right => self.version_tab = VersionTab::Remote,
             KeyCode::Char('i') | KeyCode::Char('I') => self.open_install_modal(),
             KeyCode::Char('f') | KeyCode::Char('F') => self.install_fabric_selected(),
+            KeyCode::Char('g') | KeyCode::Char('G') => self.install_mod_loader_selected("Forge"),
+            KeyCode::Char('n') | KeyCode::Char('N') => self.install_mod_loader_selected("NeoForge"),
             KeyCode::Char('/') => self.open_filter_modal(),
             KeyCode::Char('l') | KeyCode::Char('L') => self.load_manifest(),
             KeyCode::Char('d') | KeyCode::Char('D') => self.set_default_selected(),
@@ -1484,6 +1549,22 @@ impl App {
             ),
             Some(version) => self.start_fabric_install(version),
             None => self.set_status(Level::Error, "Select a Minecraft version first."),
+        }
+    }
+
+    fn install_mod_loader_selected(&mut self, loader_name: &str) {
+        let version = match self.version_tab {
+            VersionTab::Installed => self
+                .installed
+                .get(self.installed_sel)
+                .map(|version| version.id.clone()),
+            VersionTab::Remote => self.remote_selected_id(),
+        };
+        match (loader_name, version) {
+            ("Forge", Some(version)) => self.start_forge_install(version),
+            ("NeoForge", Some(version)) => self.start_neoforge_install(version),
+            (_, None) => self.set_status(Level::Error, "Select a Minecraft version first."),
+            _ => unreachable!(),
         }
     }
 

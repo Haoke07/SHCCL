@@ -2,6 +2,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+use std::process::Stdio;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+
 use crate::auth::{Account, AccountStore};
 use crate::config::{InstanceConfig, LauncherConfig};
 use crate::download::{DownloadTask, Downloader, build_http_client};
@@ -13,12 +17,39 @@ use crate::paths::{LauncherPaths, validate_version_id};
 use crate::progress::{Phase, ProgressEvent, ProgressSink};
 use crate::runtime::RuntimeManager;
 use crate::util::{read_json, read_lock, write_bytes_atomic, write_json, write_lock};
+
 use crate::version::{AssetIndex, VersionDetails, VersionManifest};
+
+const LEGACY_LAUNCHER_PROFILE: &str = "launcher_profiles.json";
 
 const VERSION_MANIFEST_URL: &str =
     "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 const RESOURCES_BASE_URL: &str = "https://resources.download.minecraft.net";
 const FABRIC_META_BASE_URL: &str = "https://meta.fabricmc.net/v2/versions/loader";
+const FORGE_MAVEN_BASE_URL: &str = "https://maven.minecraftforge.net/net/minecraftforge/forge";
+const NEOFORGE_MAVEN_BASE_URL: &str = "https://maven.neoforged.net/releases/net/neoforged/neoforge";
+
+#[derive(Debug, Clone, Copy)]
+enum ModLoader {
+    Forge,
+    NeoForge,
+}
+
+impl ModLoader {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Forge => "Forge",
+            Self::NeoForge => "NeoForge",
+        }
+    }
+
+    fn maven_base_url(self) -> &'static str {
+        match self {
+            Self::Forge => FORGE_MAVEN_BASE_URL,
+            Self::NeoForge => NEOFORGE_MAVEN_BASE_URL,
+        }
+    }
+}
 
 #[derive(Debug, serde::Deserialize)]
 struct FabricLoaderEntry {
@@ -32,15 +63,95 @@ struct FabricLoader {
     stable: bool,
 }
 
-fn validate_fabric_component(value: &str, name: &str) -> Result<()> {
+fn validate_loader_component(value: &str, loader: ModLoader, name: &str) -> Result<()> {
     if value.is_empty()
         || !value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+'))
     {
-        return Err(Error::Config(format!("invalid Fabric {name}: {value:?}")));
+        return Err(Error::Config(format!(
+            "invalid {} {name}: {value:?}",
+            loader.name()
+        )));
     }
     Ok(())
+}
+
+fn maven_versions(metadata: &str) -> Vec<String> {
+    let mut versions = Vec::new();
+    let mut rest = metadata;
+    while let Some(start) = rest.find("<version>") {
+        let after_start = &rest[start + "<version>".len()..];
+        let Some(end) = after_start.find("</version>") else {
+            break;
+        };
+        let version = after_start[..end].trim();
+        if !version.is_empty() && !versions.iter().any(|item| item == version) {
+            versions.push(version.to_owned());
+        }
+        rest = &after_start[end + "</version>".len()..];
+    }
+    versions
+}
+
+/// Forge's legacy installer only checks that the official launcher's profile
+/// file exists. SHCCL does not use it, but creating the minimal valid document
+/// lets the installer target our launcher root without replacing user data.
+fn ensure_legacy_launcher_profile(root: &Path) -> Result<()> {
+    let path = root.join(LEGACY_LAUNCHER_PROFILE);
+    if !path.exists() {
+        write_bytes_atomic(&path, br#"{"profiles":{}}"#)?;
+    }
+    Ok(())
+}
+
+fn mod_loader_profile_id(
+    loader: ModLoader,
+    minecraft_version: &str,
+    maven_version: &str,
+) -> String {
+    match loader {
+        ModLoader::Forge => {
+            let version = maven_version
+                .strip_prefix(&format!("{minecraft_version}-"))
+                .unwrap_or(maven_version);
+            format!("{minecraft_version}-forge-{version}")
+        }
+        ModLoader::NeoForge if maven_version.starts_with(&format!("{minecraft_version}-")) => {
+            let version = maven_version
+                .strip_prefix(&format!("{minecraft_version}-"))
+                .unwrap_or(maven_version);
+            format!("{minecraft_version}-neoforge-{version}")
+        }
+        ModLoader::NeoForge => format!("neoforge-{maven_version}"),
+    }
+}
+
+fn select_loader_version(
+    metadata: &str,
+    loader: ModLoader,
+    minecraft_version: &str,
+) -> Result<String> {
+    let prefix = match loader {
+        ModLoader::Forge => format!("{minecraft_version}-"),
+        ModLoader::NeoForge => {
+            let mut parts = minecraft_version.split('.');
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some("1"), Some(minor), Some(patch)) => format!("{minor}.{patch}."),
+                _ => format!("{minecraft_version}-"),
+            }
+        }
+    };
+    maven_versions(metadata)
+        .into_iter()
+        .rev()
+        .find(|version| version.starts_with(&prefix))
+        .ok_or_else(|| {
+            Error::Download(format!(
+                "{} Maven has no installer compatible with Minecraft {minecraft_version}",
+                loader.name()
+            ))
+        })
 }
 
 /// Contents of the empty ZIP archive Mojang publishes as a placeholder JAR.
@@ -540,9 +651,9 @@ impl Launcher {
         loader_version: Option<&str>,
         sink: &ProgressSink,
     ) -> Result<InstallReport> {
-        validate_fabric_component(minecraft_version, "Minecraft version")?;
+        validate_loader_component(minecraft_version, ModLoader::Forge, "Minecraft version")?;
         if let Some(loader_version) = loader_version {
-            validate_fabric_component(loader_version, "Loader version")?;
+            validate_loader_component(loader_version, ModLoader::Forge, "Loader version")?;
         }
 
         sink(ProgressEvent::Step {
@@ -599,6 +710,241 @@ impl Launcher {
         });
         write_json(&self.inner.paths.version_json(&profile_id), &profile)?;
         self.install_version(&profile_id, sink).await
+    }
+
+    /// Install Minecraft Forge for a Minecraft version. When `loader_version`
+    /// is omitted, the newest version published for that Minecraft release is used.
+    pub async fn install_forge(
+        &self,
+        minecraft_version: &str,
+        loader_version: Option<&str>,
+        sink: &ProgressSink,
+    ) -> Result<InstallReport> {
+        self.install_mod_loader(ModLoader::Forge, minecraft_version, loader_version, sink)
+            .await
+    }
+
+    /// Install NeoForge for a Minecraft version. When `loader_version` is
+    /// omitted, the newest version published for that Minecraft release is used.
+    pub async fn install_neoforge(
+        &self,
+        minecraft_version: &str,
+        loader_version: Option<&str>,
+        sink: &ProgressSink,
+    ) -> Result<InstallReport> {
+        self.install_mod_loader(ModLoader::NeoForge, minecraft_version, loader_version, sink)
+            .await
+    }
+
+    async fn install_mod_loader(
+        &self,
+        loader: ModLoader,
+        minecraft_version: &str,
+        loader_version: Option<&str>,
+        sink: &ProgressSink,
+    ) -> Result<InstallReport> {
+        validate_loader_component(minecraft_version, loader, "Minecraft version")?;
+        if let Some(version) = loader_version {
+            validate_loader_component(version, loader, "loader version")?;
+        } else if let Some(profile_id) =
+            self.find_installed_mod_loader_profile(loader, minecraft_version)?
+        {
+            sink(ProgressEvent::Step {
+                phase: Phase::Version,
+                message: format!("reusing installed {} profile {profile_id}", loader.name()),
+            });
+            return Ok(InstallReport {
+                client_jar: self.inner.paths.version_jar(&profile_id),
+                version_id: profile_id,
+                libraries: 0,
+                natives: 0,
+                assets: 0,
+            });
+        }
+
+        sink(ProgressEvent::Step {
+            phase: Phase::Version,
+            message: format!(
+                "installing Minecraft {minecraft_version} for {}",
+                loader.name()
+            ),
+        });
+        self.install_version(minecraft_version, sink).await?;
+
+        let maven_version = match loader_version {
+            Some(version) => match loader {
+                ModLoader::Forge if !version.starts_with(&format!("{minecraft_version}-")) => {
+                    format!("{minecraft_version}-{version}")
+                }
+                _ => version.to_owned(),
+            },
+            None => {
+                sink(ProgressEvent::Step {
+                    phase: Phase::Version,
+                    message: format!(
+                        "selecting the latest {} release for Minecraft {minecraft_version}",
+                        loader.name()
+                    ),
+                });
+                let metadata_url = format!("{}/maven-metadata.xml", loader.maven_base_url());
+                let metadata = self.inner.downloader.fetch_text(&metadata_url).await?;
+                select_loader_version(&metadata, loader, minecraft_version)?
+            }
+        };
+
+        let profile_id = mod_loader_profile_id(loader, minecraft_version, &maven_version);
+        validate_version_id(&profile_id)?;
+        if self.is_installed(&profile_id) {
+            sink(ProgressEvent::Step {
+                phase: Phase::Version,
+                message: format!("reusing installed {} profile {profile_id}", loader.name()),
+            });
+            return Ok(InstallReport {
+                client_jar: self.inner.paths.version_jar(&profile_id),
+                version_id: profile_id,
+                libraries: 0,
+                natives: 0,
+                assets: 0,
+            });
+        }
+
+        let installer_url = format!(
+            "{}/{maven_version}/{}-{maven_version}-installer.jar",
+            loader.maven_base_url(),
+            match loader {
+                ModLoader::Forge => "forge",
+                ModLoader::NeoForge => "neoforge",
+            }
+        );
+        let installer_dir = self.inner.paths.root().join("installers");
+        let installer_path = installer_dir.join(format!(
+            "{}-{maven_version}-installer.jar",
+            loader.name().to_ascii_lowercase()
+        ));
+        sink(ProgressEvent::Step {
+            phase: Phase::Version,
+            message: format!("downloading {} installer {maven_version}", loader.name()),
+        });
+        self.inner
+            .downloader
+            .download_all(
+                vec![DownloadTask::new(installer_url, installer_path.clone())],
+                Phase::Version,
+                sink,
+            )
+            .await?;
+
+        let base_details = self.load_installed_details(minecraft_version, &mut HashSet::new())?;
+        let config = self.effective_config(minecraft_version)?;
+        let java = self
+            .resolve_java(
+                config.java_path.as_deref(),
+                required_java(minecraft_version, &base_details),
+                sink,
+            )
+            .await?;
+        ensure_legacy_launcher_profile(self.inner.paths.root())?;
+        sink(ProgressEvent::Step {
+            phase: Phase::Version,
+            message: format!("running {} installer {maven_version}", loader.name()),
+        });
+        let mut child = Command::new(&java.path)
+            .arg("-jar")
+            .arg(&installer_path)
+            .arg("--installClient")
+            .arg(self.inner.paths.root())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| {
+                Error::Launch(format!(
+                    "could not start {} installer: {error}",
+                    loader.name()
+                ))
+            })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            Error::Launch(format!(
+                "could not capture {} installer stdout",
+                loader.name()
+            ))
+        })?;
+        let stderr = child.stderr.take().ok_or_else(|| {
+            Error::Launch(format!(
+                "could not capture {} installer stderr",
+                loader.name()
+            ))
+        })?;
+        let stdout_sink = sink.clone();
+        let stderr_sink = sink.clone();
+        let stdout_reader = tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Some(line) = lines.next_line().await? {
+                stdout_sink(ProgressEvent::Log {
+                    stream: crate::progress::LogStream::Stdout,
+                    line,
+                });
+            }
+            Ok::<(), std::io::Error>(())
+        });
+        let stderr_reader = tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Some(line) = lines.next_line().await? {
+                stderr_sink(ProgressEvent::Log {
+                    stream: crate::progress::LogStream::Stderr,
+                    line,
+                });
+            }
+            Ok::<(), std::io::Error>(())
+        });
+        let status = child.wait().await?;
+        for reader in [stdout_reader, stderr_reader] {
+            reader
+                .await
+                .map_err(|error| Error::Launch(format!("installer log task failed: {error}")))??;
+        }
+        if !status.success() {
+            return Err(Error::Launch(format!(
+                "{} installer exited with {status}",
+                loader.name(),
+            )));
+        }
+
+        if !self.inner.paths.version_json(&profile_id).exists() {
+            return Err(Error::Download(format!(
+                "{} installer completed but did not create profile {profile_id}",
+                loader.name()
+            )));
+        }
+        sink(ProgressEvent::Step {
+            phase: Phase::Version,
+            message: format!("installing {} profile {profile_id}", loader.name()),
+        });
+        self.install_version(&profile_id, sink).await
+    }
+
+    fn find_installed_mod_loader_profile(
+        &self,
+        loader: ModLoader,
+        minecraft_version: &str,
+    ) -> Result<Option<String>> {
+        let forge_prefix = format!("{minecraft_version}-forge-");
+        let legacy_neoforge_prefix = format!("{minecraft_version}-neoforge-");
+        let mut matches = self
+            .installed_versions()?
+            .into_iter()
+            .filter(|version| match loader {
+                ModLoader::Forge => version.id.starts_with(&forge_prefix),
+                ModLoader::NeoForge => {
+                    version.id.starts_with(&legacy_neoforge_prefix)
+                        || version.id.starts_with("neoforge-")
+                }
+            })
+            .map(|version| version.id)
+            .filter(|id| self.is_installed(id))
+            .collect::<Vec<_>>();
+        matches.sort();
+        Ok(matches.pop())
     }
 
     /// Build and spawn the game process.

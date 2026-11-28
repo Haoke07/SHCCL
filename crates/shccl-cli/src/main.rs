@@ -45,6 +45,24 @@ enum Command {
         loader: Option<String>,
     },
 
+    /// Install Forge for a Minecraft version.
+    Forge {
+        /// Base Minecraft version, for example 1.20.1.
+        minecraft_version: String,
+        /// Forge version. Defaults to the latest compatible release.
+        #[arg(long)]
+        loader: Option<String>,
+    },
+
+    /// Install NeoForge for a Minecraft version.
+    NeoForge {
+        /// Base Minecraft version, for example 1.21.4.
+        minecraft_version: String,
+        /// NeoForge version. Defaults to the latest compatible release.
+        #[arg(long)]
+        loader: Option<String>,
+    },
+
     /// Create and select an account.
     Login {
         #[command(subcommand)]
@@ -114,6 +132,22 @@ struct LaunchArgs {
     /// Fabric Loader version to install; requires `--fabric`.
     #[arg(long, requires = "fabric")]
     fabric_loader: Option<String>,
+
+    /// Install and launch Forge for this Minecraft version.
+    #[arg(long, conflicts_with = "fabric")]
+    forge: bool,
+
+    /// Forge version to install; requires `--forge`.
+    #[arg(long, requires = "forge")]
+    forge_loader: Option<String>,
+
+    /// Install and launch NeoForge for this Minecraft version.
+    #[arg(long, conflicts_with_all = ["fabric", "forge"])]
+    neoforge: bool,
+
+    /// NeoForge version to install; requires `--neoforge`.
+    #[arg(long, requires = "neoforge")]
+    neoforge_loader: Option<String>,
 
     /// Account username or UUID. Falls back to the selected account.
     #[arg(long)]
@@ -207,6 +241,14 @@ async fn main() -> Result<()> {
             minecraft_version,
             loader,
         } => install_fabric(&launcher, &minecraft_version, loader.as_deref()).await,
+        Command::Forge {
+            minecraft_version,
+            loader,
+        } => install_forge(&launcher, &minecraft_version, loader.as_deref()).await,
+        Command::NeoForge {
+            minecraft_version,
+            loader,
+        } => install_neoforge(&launcher, &minecraft_version, loader.as_deref()).await,
         Command::Login { method } => login(&launcher, method).await,
         Command::Accounts => accounts(&launcher),
         Command::Select { account } => select(&launcher, &account),
@@ -308,15 +350,43 @@ async fn install_fabric(
     let report = launcher
         .install_fabric(minecraft_version, loader_version, &cli_progress())
         .await?;
+    print_install_report("Fabric", report);
+    Ok(())
+}
+
+async fn install_forge(
+    launcher: &Launcher,
+    minecraft_version: &str,
+    loader_version: Option<&str>,
+) -> Result<()> {
+    let report = launcher
+        .install_forge(minecraft_version, loader_version, &cli_progress())
+        .await?;
+    print_install_report("Forge", report);
+    Ok(())
+}
+
+async fn install_neoforge(
+    launcher: &Launcher,
+    minecraft_version: &str,
+    loader_version: Option<&str>,
+) -> Result<()> {
+    let report = launcher
+        .install_neoforge(minecraft_version, loader_version, &cli_progress())
+        .await?;
+    print_install_report("NeoForge", report);
+    Ok(())
+}
+
+fn print_install_report(loader: &str, report: shccl_core::InstallReport) {
     println!(
-        "Installed Fabric {}: {} libraries, {} native archives, {} assets -> {}",
+        "Installed {loader} {}: {} libraries, {} native archives, {} assets -> {}",
         report.version_id,
         report.libraries,
         report.natives,
         report.assets,
         report.client_jar.display()
     );
-    Ok(())
 }
 
 async fn login(launcher: &Launcher, method: LoginMethod) -> Result<()> {
@@ -444,16 +514,39 @@ async fn launch(launcher: &Launcher, args: LaunchArgs) -> Result<()> {
     // Renew expired Microsoft tokens before preparing or starting the game.
     let account = launcher.refresh_account(&account).await?;
 
-    if args.fabric {
+    if args.fabric || args.forge || args.neoforge {
         if args.dry_run {
             bail!(
-                "`--dry-run --fabric` cannot install the Fabric profile; run `shccl launch {version_id} --fabric` first"
+                "`--dry-run` cannot install a mod-loader profile; run `shccl launch {version_id} --fabric`, `--forge`, or `--neoforge` first"
             );
         }
-        eprintln!("Preparing Fabric for Minecraft {version_id}.");
-        let report = launcher
-            .install_fabric(&version_id, args.fabric_loader.as_deref(), &cli_progress())
-            .await?;
+        let (loader, report) = if args.fabric {
+            (
+                "Fabric",
+                launcher
+                    .install_fabric(&version_id, args.fabric_loader.as_deref(), &cli_progress())
+                    .await?,
+            )
+        } else if args.forge {
+            (
+                "Forge",
+                launcher
+                    .install_forge(&version_id, args.forge_loader.as_deref(), &cli_progress())
+                    .await?,
+            )
+        } else {
+            (
+                "NeoForge",
+                launcher
+                    .install_neoforge(
+                        &version_id,
+                        args.neoforge_loader.as_deref(),
+                        &cli_progress(),
+                    )
+                    .await?,
+            )
+        };
+        eprintln!("Prepared {loader} for Minecraft {version_id}.");
         version_id = report.version_id;
     } else if !launcher.is_installed(&version_id) {
         if args.dry_run {
@@ -688,6 +781,12 @@ fn cli_progress() -> ProgressSink {
             ),
             None => eprintln!("    [{phase}] {} {file}", format_bytes(downloaded)),
         },
-        ProgressEvent::Log { .. } => {}
+        ProgressEvent::Log { stream, line } => {
+            let label = match stream {
+                shccl_core::LogStream::Stdout => "installer",
+                shccl_core::LogStream::Stderr => "installer stderr",
+            };
+            eprintln!("    [{label}] {line}");
+        }
     })
 }
