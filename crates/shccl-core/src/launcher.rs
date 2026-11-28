@@ -18,6 +18,30 @@ use crate::version::{AssetIndex, VersionDetails, VersionManifest};
 const VERSION_MANIFEST_URL: &str =
     "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 const RESOURCES_BASE_URL: &str = "https://resources.download.minecraft.net";
+const FABRIC_META_BASE_URL: &str = "https://meta.fabricmc.net/v2/versions/loader";
+
+#[derive(Debug, serde::Deserialize)]
+struct FabricLoaderEntry {
+    loader: FabricLoader,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct FabricLoader {
+    version: String,
+    #[serde(default)]
+    stable: bool,
+}
+
+fn validate_fabric_component(value: &str, name: &str) -> Result<()> {
+    if value.is_empty()
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+'))
+    {
+        return Err(Error::Config(format!("invalid Fabric {name}: {value:?}")));
+    }
+    Ok(())
+}
 
 /// Contents of the empty ZIP archive Mojang publishes as a placeholder JAR.
 /// Mojang metadata supplies this for modern versions. Older release metadata
@@ -418,28 +442,22 @@ impl Launcher {
                 continue;
             }
 
-            if library.artifact().is_some() {
+            // Third-party profiles, including Fabric's, commonly declare a
+            // Maven repository through `url` and omit `downloads.artifact`.
+            if library.artifact().is_some() || library.url.is_some() {
                 let relative = library.artifact_path().ok_or_else(|| {
-                    Error::Download(format!("library '{}' has no path", library.name))
+                    Error::Download(format!("library '{}' has no Maven path", library.name))
                 })?;
                 let path = self.inner.paths.libraries_dir().join(&relative);
-                let artifact = library.artifact().expect("checked above");
-                let url = artifact.url.clone().or_else(|| {
-                    Some(format!(
-                        "https://libraries.minecraft.net/{}",
-                        relative.to_string_lossy()
-                    ))
-                });
-                if let Some(url) = url {
-                    let task = DownloadTask::new(url, path.clone())
-                        .with_checksum(artifact.sha1.clone(), artifact.size);
-                    library_tasks.entry(path).or_insert(task);
-                } else if !path.exists() {
-                    return Err(Error::Download(format!(
-                        "library {} has no download URL",
-                        library.name
-                    )));
-                }
+                let artifact = library.artifact();
+                let url = library.artifact_url(&relative).ok_or_else(|| {
+                    Error::Download(format!("library {} has no download URL", library.name))
+                })?;
+                let task = DownloadTask::new(url, path.clone()).with_checksum(
+                    artifact.and_then(|artifact| artifact.sha1.clone()),
+                    artifact.and_then(|artifact| artifact.size),
+                );
+                library_tasks.entry(path).or_insert(task);
             }
 
             if let Some((_classifier, artifact)) = library.native_artifact() {
@@ -508,6 +526,79 @@ impl Launcher {
             natives: native_count,
             assets: asset_count,
         })
+    }
+
+    /// Install Fabric for a Minecraft version.
+    ///
+    /// When `loader_version` is omitted, the newest stable loader published by
+    /// Fabric Meta is selected. The base Minecraft version is installed first;
+    /// Fabric's profile JSON then inherits it through the normal version
+    /// resolution path.
+    pub async fn install_fabric(
+        &self,
+        minecraft_version: &str,
+        loader_version: Option<&str>,
+        sink: &ProgressSink,
+    ) -> Result<InstallReport> {
+        validate_fabric_component(minecraft_version, "Minecraft version")?;
+        if let Some(loader_version) = loader_version {
+            validate_fabric_component(loader_version, "Loader version")?;
+        }
+
+        sink(ProgressEvent::Step {
+            phase: Phase::Version,
+            message: format!("installing Minecraft {minecraft_version} for Fabric"),
+        });
+        self.install_version(minecraft_version, sink).await?;
+
+        let loader_version = match loader_version {
+            Some(version) => version.to_string(),
+            None => {
+                sink(ProgressEvent::Step {
+                    phase: Phase::Version,
+                    message: format!(
+                        "selecting the latest stable Fabric Loader for {minecraft_version}"
+                    ),
+                });
+                let url = format!("{FABRIC_META_BASE_URL}/{minecraft_version}");
+                let loaders: Vec<FabricLoaderEntry> =
+                    self.inner.downloader.fetch_json(&url).await?;
+                loaders
+                    .iter()
+                    .find(|entry| entry.loader.stable)
+                    .map(|entry| entry.loader.version.clone())
+                    .ok_or_else(|| {
+                        Error::Download(format!(
+                            "Fabric Meta returned no stable loader for Minecraft {minecraft_version}"
+                        ))
+                    })?
+            }
+        };
+
+        sink(ProgressEvent::Step {
+            phase: Phase::Version,
+            message: format!(
+                "fetching Fabric Loader {loader_version} profile for Minecraft {minecraft_version}"
+            ),
+        });
+        let url =
+            format!("{FABRIC_META_BASE_URL}/{minecraft_version}/{loader_version}/profile/json");
+        let profile: VersionDetails = self.inner.downloader.fetch_json(&url).await?;
+        validate_version_id(&profile.id)?;
+        if profile.inherits_from.as_deref() != Some(minecraft_version) {
+            return Err(Error::Download(format!(
+                "Fabric profile {} does not inherit from Minecraft {minecraft_version}",
+                profile.id
+            )));
+        }
+
+        let profile_id = profile.id.clone();
+        sink(ProgressEvent::Step {
+            phase: Phase::Version,
+            message: format!("installing Fabric profile {profile_id}"),
+        });
+        write_json(&self.inner.paths.version_json(&profile_id), &profile)?;
+        self.install_version(&profile_id, sink).await
     }
 
     /// Build and spawn the game process.

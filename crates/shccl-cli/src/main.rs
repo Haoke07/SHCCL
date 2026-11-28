@@ -36,6 +36,15 @@ enum Command {
         version: String,
     },
 
+    /// Install Fabric Loader for a Minecraft version.
+    Fabric {
+        /// Base Minecraft version, for example 1.21.4.
+        minecraft_version: String,
+        /// Fabric Loader version. Defaults to the latest stable compatible loader.
+        #[arg(long)]
+        loader: Option<String>,
+    },
+
     /// Create and select an account.
     Login {
         #[command(subcommand)]
@@ -97,6 +106,14 @@ enum LoginMethod {
 struct LaunchArgs {
     /// Version to launch. Falls back to `default_version`.
     version: Option<String>,
+
+    /// Install and launch the latest stable Fabric Loader for this Minecraft version.
+    #[arg(long)]
+    fabric: bool,
+
+    /// Fabric Loader version to install; requires `--fabric`.
+    #[arg(long, requires = "fabric")]
+    fabric_loader: Option<String>,
 
     /// Account username or UUID. Falls back to the selected account.
     #[arg(long)]
@@ -186,6 +203,10 @@ async fn main() -> Result<()> {
         Command::Doctor => doctor(&launcher),
         Command::Versions(args) => versions(&launcher, args).await,
         Command::Install { version } => install(&launcher, &version).await,
+        Command::Fabric {
+            minecraft_version,
+            loader,
+        } => install_fabric(&launcher, &minecraft_version, loader.as_deref()).await,
         Command::Login { method } => login(&launcher, method).await,
         Command::Accounts => accounts(&launcher),
         Command::Select { account } => select(&launcher, &account),
@@ -270,6 +291,25 @@ async fn install(launcher: &Launcher, version: &str) -> Result<()> {
     let report = launcher.install_version(version, &cli_progress()).await?;
     println!(
         "Installed {}: {} libraries, {} native archives, {} assets -> {}",
+        report.version_id,
+        report.libraries,
+        report.natives,
+        report.assets,
+        report.client_jar.display()
+    );
+    Ok(())
+}
+
+async fn install_fabric(
+    launcher: &Launcher,
+    minecraft_version: &str,
+    loader_version: Option<&str>,
+) -> Result<()> {
+    let report = launcher
+        .install_fabric(minecraft_version, loader_version, &cli_progress())
+        .await?;
+    println!(
+        "Installed Fabric {}: {} libraries, {} native archives, {} assets -> {}",
         report.version_id,
         report.libraries,
         report.natives,
@@ -381,7 +421,7 @@ fn select(launcher: &Launcher, query: &str) -> Result<()> {
 
 async fn launch(launcher: &Launcher, args: LaunchArgs) -> Result<()> {
     let config = launcher.config();
-    let version_id = args
+    let mut version_id = args
         .version
         .clone()
         .or_else(|| config.default_version.clone())
@@ -404,7 +444,18 @@ async fn launch(launcher: &Launcher, args: LaunchArgs) -> Result<()> {
     // Renew expired Microsoft tokens before preparing or starting the game.
     let account = launcher.refresh_account(&account).await?;
 
-    if !launcher.is_installed(&version_id) {
+    if args.fabric {
+        if args.dry_run {
+            bail!(
+                "`--dry-run --fabric` cannot install the Fabric profile; run `shccl launch {version_id} --fabric` first"
+            );
+        }
+        eprintln!("Preparing Fabric for Minecraft {version_id}.");
+        let report = launcher
+            .install_fabric(&version_id, args.fabric_loader.as_deref(), &cli_progress())
+            .await?;
+        version_id = report.version_id;
+    } else if !launcher.is_installed(&version_id) {
         if args.dry_run {
             bail!(
                 "Minecraft {version_id} is not installed; run `shccl install {version_id}` first"

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -133,7 +133,10 @@ impl VersionDetails {
         self.libraries
             .iter()
             .filter(|library| library.is_allowed(features))
-            .filter(|library| library.downloads.artifact.is_some())
+            // Mojang libraries carry `downloads.artifact`; Fabric and other
+            // third-party profiles may instead provide Maven coordinates plus
+            // a top-level repository `url`.
+            .filter(|library| library.artifact_path().is_some())
             .collect()
     }
 
@@ -184,6 +187,10 @@ pub struct AssetIndexRef {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Library {
     pub name: String,
+    /// Maven repository containing this library when `downloads.artifact` is
+    /// omitted. Fabric profiles use this standard launcher metadata form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     #[serde(default)]
     pub downloads: LibraryDownloads,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,6 +229,28 @@ impl Library {
         self.artifact()
             .and_then(|artifact| artifact.path())
             .or_else(|| maven_path(&self.name))
+    }
+
+    /// Resolve the artifact URL from explicit download metadata or the Maven
+    /// repository declared by the version JSON.
+    pub fn artifact_url(&self, relative: &Path) -> Option<String> {
+        self.artifact()
+            .and_then(|artifact| artifact.url.clone())
+            .or_else(|| {
+                self.url.as_ref().map(|repository| {
+                    format!(
+                        "{}/{}",
+                        repository.trim_end_matches('/'),
+                        relative.to_string_lossy()
+                    )
+                })
+            })
+            .or_else(|| {
+                Some(format!(
+                    "https://libraries.minecraft.net/{}",
+                    relative.to_string_lossy()
+                ))
+            })
     }
 
     /// Resolve the native classifier for the current platform, if any.
@@ -503,6 +532,35 @@ mod tests {
                 .unwrap()
                 .to_string_lossy(),
             "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-linux.zip"
+        );
+    }
+
+    #[test]
+    fn classpath_includes_repository_declared_libraries() {
+        let details: VersionDetails = serde_json::from_value(json!({
+            "id": "fabric-test",
+            "libraries": [{
+                "name": "net.fabricmc:fabric-loader:0.16.10",
+                "url": "https://maven.fabricmc.net/"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(details.classpath_libraries(&HashMap::new()).len(), 1);
+    }
+
+    #[test]
+    fn library_repository_url_resolves_maven_coordinates() {
+        let library: Library = serde_json::from_value(json!({
+            "name": "net.fabricmc:fabric-loader:0.16.10",
+            "url": "https://maven.fabricmc.net/"
+        }))
+        .unwrap();
+        let relative = library.artifact_path().unwrap();
+        assert_eq!(
+            library.artifact_url(&relative).as_deref(),
+            Some(
+                "https://maven.fabricmc.net/net/fabricmc/fabric-loader/0.16.10/fabric-loader-0.16.10.jar"
+            )
         );
     }
 
