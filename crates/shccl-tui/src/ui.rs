@@ -298,7 +298,7 @@ fn draw_versions(frame: &mut Frame, app: &mut App, area: Rect) {
                 app.installed_state.select(None);
                 frame.render_widget(
                     Paragraph::new(Line::from(Span::styled(
-                        "No installed versions yet. Press l to load the remote manifest, then i to install.",
+                        "No installed versions yet. Press l to load the remote manifest, then i to install or f for Fabric.",
                         Style::default().fg(MUTED),
                     ))),
                     chunks[2],
@@ -711,8 +711,11 @@ fn draw_help(frame: &mut Frame) {
         help_line("q / Esc", "Quit (Esc closes a dialog first)"),
         Line::from(""),
         help_line("Dashboard", "Enter refreshes and re-detects Java"),
-        help_line("Versions", "← → switch tab · i install · l load remote"),
-        help_line("", "f filter · d set default · p preview · v verify"),
+        help_line(
+            "Versions",
+            "← → switch tab · i install · f install Fabric · l load remote",
+        ),
+        help_line("", "/ filter · d set default · p preview · v verify"),
         help_line(
             "Accounts",
             "a add offline account · m Microsoft sign-in · Enter select",

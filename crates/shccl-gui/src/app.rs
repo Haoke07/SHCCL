@@ -266,6 +266,7 @@ pub(crate) enum Action {
     EditRemoteFilter,
     InstallInput,
     InstallVersion(String),
+    InstallFabric(String),
     RepairVersion(String),
     LaunchVersion(String),
     PreviewLaunch(String),
@@ -882,6 +883,70 @@ impl App {
         self.run_install(version);
     }
 
+    fn start_fabric_install(&mut self, minecraft_version: String) {
+        if minecraft_version.starts_with("fabric-loader-") {
+            self.set_status(
+                Level::Info,
+                format!("{minecraft_version} is already a Fabric profile; select its Minecraft base version."),
+            );
+            return;
+        }
+        if !self.ensure_idle() {
+            return;
+        }
+
+        self.busy = Some(Busy::new(format!(
+            "Installing Fabric for Minecraft {minecraft_version}"
+        )));
+        self.push_log(format!(
+            "==> [fabric] installing latest stable Fabric Loader for Minecraft {minecraft_version}"
+        ));
+        let launcher = self.launcher.clone();
+        let tx = self.events_tx.clone();
+        let progress_tx = self.progress_tx.clone();
+        self.runtime.spawn(async move {
+            let sink = App::progress_sink(progress_tx);
+            let result = launcher
+                .install_fabric(&minecraft_version, None, &sink)
+                .await;
+            if let Ok(list) = launcher.installed_versions() {
+                let _ = tx.send(BackendEvent::Installed(list));
+            }
+            let (ok, message) = match result {
+                Ok(report) => (
+                    true,
+                    format!(
+                        "Installed Fabric {}: {} libraries, {} native archives, {} assets.",
+                        report.version_id, report.libraries, report.natives, report.assets
+                    ),
+                ),
+                Err(error) => (
+                    false,
+                    format!("Fabric installation failed for {minecraft_version}: {error}"),
+                ),
+            };
+            let _ = tx.send(BackendEvent::TaskDone {
+                task: TaskKind::Install,
+                ok,
+                message,
+            });
+        });
+    }
+
+    fn install_fabric_selected(&mut self) {
+        let version = match self.version_tab {
+            VersionTab::Installed => self
+                .installed
+                .get(self.installed_sel)
+                .map(|version| version.id.clone()),
+            VersionTab::Remote => self.remote_selected_id(),
+        };
+        match version {
+            Some(version) => self.start_fabric_install(version),
+            None => self.set_status(Level::Error, "Select a Minecraft version first."),
+        }
+    }
+
     fn run_install(&mut self, version: String) {
         self.push_log(format!("==> [install] installing Minecraft {version}"));
         let launcher = self.launcher.clone();
@@ -1303,8 +1368,8 @@ impl App {
             Keycode::Left => self.version_tab = VersionTab::Installed,
             Keycode::Right => self.version_tab = VersionTab::Remote,
             Keycode::I => self.open_install_modal(),
+            Keycode::F => self.install_fabric_selected(),
             Keycode::L => self.load_manifest(),
-            Keycode::F => self.open_filter_modal(),
             Keycode::D => self.set_default_selected(),
             Keycode::P => {
                 if let Some(version) = self.installed.get(self.installed_sel) {
@@ -2025,6 +2090,7 @@ impl App {
             Action::EditRemoteFilter => self.open_filter_modal(),
             Action::InstallInput => self.open_install_modal(),
             Action::InstallVersion(version) => self.start_install(version),
+            Action::InstallFabric(version) => self.start_fabric_install(version),
             Action::RepairVersion(version) => self.repair_version(version),
             Action::LaunchVersion(version) => self.start_launch(version),
             Action::PreviewLaunch(version) => self.preview_launch(version),

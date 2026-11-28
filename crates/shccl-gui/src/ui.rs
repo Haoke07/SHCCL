@@ -635,9 +635,14 @@ impl Painter<'_> {
                         "Preview",
                         Action::PreviewLaunch(version.id.clone()),
                     )?;
+                    self.button(
+                        FRect::new(main.x + 246.0, action_y, 94.0, 22.0),
+                        "Install Fabric",
+                        Action::InstallFabric(version.id.clone()),
+                    )?;
                 }
                 self.button(
-                    FRect::new(main.x + 246.0, action_y, 64.0, 22.0),
+                    FRect::new(main.x + 346.0, action_y, 64.0, 22.0),
                     "Logs",
                     Action::SetPage(Page::Logs),
                 )?;
@@ -657,7 +662,12 @@ impl Painter<'_> {
                     self.button(
                         FRect::new(main.x + 152.0, action_y, 88.0, 22.0),
                         "Set default",
-                        Action::SetDefaultVersion(id),
+                        Action::SetDefaultVersion(id.clone()),
+                    )?;
+                    self.button(
+                        FRect::new(main.x + 246.0, action_y, 94.0, 22.0),
+                        "Install Fabric",
+                        Action::InstallFabric(id),
                     )?;
                 }
             }

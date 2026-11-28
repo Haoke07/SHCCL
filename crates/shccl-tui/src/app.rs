@@ -878,6 +878,48 @@ impl App {
         self.run_install(version);
     }
 
+    fn start_fabric_install(&mut self, minecraft_version: String) {
+        if !self.ensure_idle() {
+            return;
+        }
+
+        self.busy = Some(Busy::new(format!(
+            "Installing Fabric for Minecraft {minecraft_version}"
+        )));
+        self.push_log(format!(
+            "==> [fabric] installing latest stable Fabric Loader for Minecraft {minecraft_version}"
+        ));
+        let launcher = self.launcher.clone();
+        let tx = self.events_tx.clone();
+        self.runtime.spawn(async move {
+            let sink = App::progress_sink(tx.clone());
+            let result = launcher
+                .install_fabric(&minecraft_version, None, &sink)
+                .await;
+            if let Ok(list) = launcher.installed_versions() {
+                let _ = tx.send(BackendEvent::Installed(list));
+            }
+            let (ok, message) = match result {
+                Ok(report) => (
+                    true,
+                    format!(
+                        "Installed Fabric {}: {} libraries, {} native archives, {} assets.",
+                        report.version_id, report.libraries, report.natives, report.assets
+                    ),
+                ),
+                Err(error) => (
+                    false,
+                    format!("Fabric installation failed for {minecraft_version}: {error}"),
+                ),
+            };
+            let _ = tx.send(BackendEvent::TaskDone {
+                task: TaskKind::Install,
+                ok,
+                message,
+            });
+        });
+    }
+
     fn run_install(&mut self, version: String) {
         self.push_log(format!("==> [install] installing Minecraft {version}"));
         let launcher = self.launcher.clone();
@@ -1277,8 +1319,9 @@ impl App {
             KeyCode::Left | KeyCode::Char('h') => self.version_tab = VersionTab::Installed,
             KeyCode::Right => self.version_tab = VersionTab::Remote,
             KeyCode::Char('i') | KeyCode::Char('I') => self.open_install_modal(),
+            KeyCode::Char('f') | KeyCode::Char('F') => self.install_fabric_selected(),
+            KeyCode::Char('/') => self.open_filter_modal(),
             KeyCode::Char('l') | KeyCode::Char('L') => self.load_manifest(),
-            KeyCode::Char('f') | KeyCode::Char('F') => self.open_filter_modal(),
             KeyCode::Char('d') | KeyCode::Char('D') => self.set_default_selected(),
             KeyCode::Char('p') | KeyCode::Char('P') => {
                 if let Some(version) = self.installed.get(self.installed_sel) {
@@ -1421,6 +1464,26 @@ impl App {
                 self.set_status(Level::Info, "Refreshed local state and Java detection.");
             }
             Page::Logs => {}
+        }
+    }
+
+    fn install_fabric_selected(&mut self) {
+        let version = match self.version_tab {
+            VersionTab::Installed => self
+                .installed
+                .get(self.installed_sel)
+                .map(|version| version.id.clone()),
+            VersionTab::Remote => self.remote_selected_id(),
+        };
+        match version {
+            Some(version) if version.starts_with("fabric-loader-") => self.set_status(
+                Level::Info,
+                format!(
+                    "{version} is already a Fabric profile; select its Minecraft base version."
+                ),
+            ),
+            Some(version) => self.start_fabric_install(version),
+            None => self.set_status(Level::Error, "Select a Minecraft version first."),
         }
     }
 
